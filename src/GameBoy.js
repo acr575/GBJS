@@ -90,6 +90,7 @@ class GameBoy {
     this.#handleQuitGameModal();
     this.#handleUserLeaveWindow();
     this.cpu.init();
+    this.#attachSerialConsole();
     this.#setInitScreenText();
   }
 
@@ -121,6 +122,7 @@ class GameBoy {
       // Game loaded
       this.#setSavEnabled(this.cpu.mmu.hasBattery());
       this.#switchState("running");
+      this.#clearSerialLog();
       this.#start();
     });
   }
@@ -256,6 +258,7 @@ class GameBoy {
     // Reset memory and registers
     this.cpu = new CPU();
     this.cpu.init();
+    this.#attachSerialConsole();
 
     // Reset screen
     this.#setInitScreenText();
@@ -837,6 +840,22 @@ class GameBoy {
     this.#updateActiveChannels();
     this.#updateVolume();
     this.#updateActiveChannels();
+  }
+
+  #attachSerialConsole() {
+    const log = document.getElementById("serial-log");
+    this.#clearSerialLog();
+    if (!log) return;
+    this.cpu.serial.onTransmitted = (byte) => {
+      if (byte !== 10 && byte !== 13 && (byte < 32 || byte >= 127)) return;
+      log.textContent = (log.textContent + String.fromCharCode(byte)).slice(-4000);
+      log.scrollTop = log.scrollHeight;
+    };
+  }
+
+  #clearSerialLog() {
+    const log = document.getElementById("serial-log");
+    if (log) log.textContent = "";
   }
 
   #isUserScreenPortrait() {

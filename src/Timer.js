@@ -44,6 +44,7 @@ export class Timer {
   updateTimers(cycles) {
     const regs = this.mmu.ioRegs;
     let reloaded = false;
+    const counterBefore = this.#counter;
 
     for (let i = 0; i < cycles; i++) {
       reloaded = false;
@@ -65,6 +66,8 @@ export class Timer {
 
     regs[DIV] = this.#counter >>> 8;
     this.#reloadCycle = reloaded;
+    // Bit 8 of this counter is the serial clock (8192 Hz).
+    this.cpu.serial.onDivAdvance(counterBefore, cycles);
   }
 
   /** Writing any value to FF04 zeroes the whole counter, not just the visible byte. */
@@ -77,6 +80,8 @@ export class Timer {
       this.#incrementTima();
     // Bit 12 falling through the reset also steps the APU frame sequencer.
     this.cpu.apu.onDivReset(previous);
+    // Bit 8 falling through the same reset clocks the serial shifter.
+    this.cpu.serial.onDivReset(previous);
   }
 
   /**
