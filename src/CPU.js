@@ -39,6 +39,11 @@ export class CPU {
   // Set when HALT runs with IME clear and an interrupt already pending.
   // The next opcode fetch does not advance PC.
   #haltBug = false;
+  // T-cycles elapsed inside the instruction currently executing. Memory
+  // accesses are stamped with this so OAM DMA sees the M-cycle they land on,
+  // not the start of the whole instruction. Closed outside #execInstruction.
+  #busOpen = false;
+  #busOffset = 0;
 
   constructor() {
     this.#registersValues = new Uint8Array(8); // a-l 8 bit registers
@@ -101,6 +106,33 @@ export class CPU {
     this.mmu.writeByte(0xff47, 0xfc);
     this.mmu.writeByte(0xff48, 0xff);
     this.mmu.writeByte(0xff49, 0xff);
+    // The write above requests a DMA. Boot has already finished it; leaving
+    // it running would occupy the bus for the first 160 µs of the program.
+    this.gpu.settleOamDma();
+  }
+
+  /**
+   * Absolute T-cycle of a CPU memory access. Within an instruction this is
+   * the M-cycle the access falls on; otherwise it is the last completed cycle.
+   * @returns {number}
+   */
+  busTime() {
+    return this.#cycleCounter + (this.#busOpen ? this.#busOffset : 0);
+  }
+
+  /** One CPU memory access consumes one M-cycle (4 T-cycles). */
+  noteBusAccess() {
+    if (this.#busOpen) this.#busOffset += 4;
+  }
+
+  #openBus() {
+    this.#busOffset = 0;
+    this.#busOpen = true;
+  }
+
+  #closeBus() {
+    this.#busOpen = false;
+    this.#busOffset = 0;
   }
 
   static Registers = Object.freeze({
@@ -264,36 +296,41 @@ export class CPU {
 
   #execInstruction() {
     this.apu.beginInstruction();
-    const opcode = this.mmu.readByte(this.pc); // Fetch opcode
-    const fetch = this.#instructionTable[opcode]; // Decode opcode
+    this.#openBus();
+    try {
+      const opcode = this.mmu.readByte(this.pc); // Fetch opcode
+      const fetch = this.#instructionTable[opcode]; // Decode opcode
 
-    if (!fetch)
-      throw new Error(
-        "Unknown opcode: 0x" +
-          opcode.toString(16) +
-          " at 0x" +
-          this.pc.toString(16)
-      );
+      if (!fetch)
+        throw new Error(
+          "Unknown opcode: 0x" +
+            opcode.toString(16) +
+            " at 0x" +
+            this.pc.toString(16)
+        );
 
-    // Halt bug: the opcode was fetched, but PC did not advance. Operand
-    // reads use PC+1, so backing PC up by one makes them reread that byte.
-    // A one-byte instruction therefore runs twice.
-    let bugged = false;
-    if (this.#haltBug) {
-      this.#haltBug = false;
-      bugged = true;
-      this.pc = (this.pc - 1) & 0xffff;
+      // Halt bug: the opcode was fetched, but PC did not advance. Operand
+      // reads use PC+1, so backing PC up by one makes them reread that byte.
+      // A one-byte instruction therefore runs twice.
+      let bugged = false;
+      if (this.#haltBug) {
+        this.#haltBug = false;
+        bugged = true;
+        this.pc = (this.pc - 1) & 0xffff;
+      }
+
+      const oldPC = this.pc;
+      fetch.instruction(); // Execute opcode
+      if (oldPC === this.pc || fetch.mnemonic[0] === "JR") {
+        this.pc += fetch.length; // Update PC if it wasn't modified by a jump or subroutine instruction, except JR
+        if (bugged) this.pc &= 0xffff;
+      }
+
+      // Return instruction cycles
+      return typeof fetch.cycles === "function" ? fetch.cycles() : fetch.cycles;
+    } finally {
+      this.#closeBus();
     }
-
-    const oldPC = this.pc;
-    fetch.instruction(); // Execute opcode
-    if (oldPC === this.pc || fetch.mnemonic[0] === "JR") {
-      this.pc += fetch.length; // Update PC if it wasn't modified by a jump or subroutine instruction, except JR
-      if (bugged) this.pc &= 0xffff;
-    }
-
-    // Return instruction cycles
-    return typeof fetch.cycles === "function" ? fetch.cycles() : fetch.cycles;
   }
 
   emulateFrame() {
@@ -404,6 +441,7 @@ export class CPU {
    */
   #advance(cycles) {
     this.#cycleCounter += cycles;
+    this.gpu.catchUpDma(this.#cycleCounter);
     this.timer.updateTimers(cycles);
     const vBlank = this.gpu.updateGraphics(cycles);
     this.apu.updateAudio(cycles);

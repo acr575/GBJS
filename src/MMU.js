@@ -160,6 +160,7 @@ export class MMU {
     ].map((arr) => arr.fill(0));
 
     this.#ie = 0;
+    this.cpu.gpu.resetOamDma();
   }
 
   #getRamBanksNumber(ramSizeCode) {
@@ -182,6 +183,33 @@ export class MMU {
   }
 
   readByte(addr) {
+    // The scanline renderer is not the CPU. It still must not observe OAM
+    // while a DMA owns it, but it does not take the CPU's bus conflict.
+    if (this.cpu.gpu.takingPpuBus()) return this.#readForPpu(addr);
+
+    const time = this.cpu.busTime();
+    this.cpu.gpu.catchUpDma(time);
+    const overridden = this.cpu.gpu.dmaRead(addr, time);
+    this.cpu.noteBusAccess();
+    if (overridden !== null) return overridden;
+    return this.readRaw(addr);
+  }
+
+  #readForPpu(addr) {
+    const time = this.cpu.busTime();
+    this.cpu.gpu.catchUpDma(time);
+    if (addr >= 0xfe00 && addr < 0xfea0 && this.cpu.gpu.blocksOam(time))
+      return 0xff;
+    return this.readRaw(addr);
+  }
+
+  /**
+   * Physical read, with no OAM DMA. The DMA unit and the CPU conflict path
+   * both come through here so a transfer cannot observe itself.
+   * @param {number} addr
+   * @returns {number}
+   */
+  readRaw(addr) {
     // ROM Bank 00. MBC1 mode 1 can map this with the secondary register.
     if (addr >= 0 && addr < 0x4000)
       return this.#MBC1 ? this.#readMbc1Rom(addr, false) : this.cartridge[addr];
@@ -228,6 +256,22 @@ export class MMU {
   }
 
   writeByte(addr, val) {
+    if (this.cpu.gpu.takingPpuBus()) {
+      this.#writeRaw(addr, val);
+      return;
+    }
+
+    const time = this.cpu.busTime();
+    this.cpu.gpu.catchUpDma(time);
+    if (this.cpu.gpu.dmaBlocksWrite(addr, time)) {
+      this.cpu.noteBusAccess();
+      return;
+    }
+    this.#writeRaw(addr, val);
+    this.cpu.noteBusAccess();
+  }
+
+  #writeRaw(addr, val) {
     // ROM
     if (addr >= 0 && addr < 0x8000) this.#handleBankChange(addr, val);
     // VRAM
