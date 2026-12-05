@@ -210,6 +210,8 @@ export class MMU {
     // I/O Registers
     else if (addr >= 0xff00 && addr < 0xff80) {
       if (addr == 0xff00) return this.cpu.joypad.readJoypad();
+      // SC unused bits read as 1.
+      if (addr == 0xff02) return this.cpu.serial.readSC();
       // Bits 5-7 of IF are unused and read as 1.
       if (addr == 0xff0f) return this.ioRegs[0x0f] | 0xe0;
       // NR10–NR52, unused FF27–FF2F, and wave RAM. Reads apply the unused-bit masks.
@@ -269,6 +271,8 @@ export class MMU {
     else if (addr == 0xff06) this.cpu.timer.writeTma(val);
     else if (addr == 0xff07) this.cpu.timer.writeTac(val);
     else if (addr == 0xff00) this.cpu.joypad.writeByte(addr & 0x7f, val);
+    else if (addr == 0xff01) this.cpu.serial.writeSB(val);
+    else if (addr == 0xff02) this.cpu.serial.writeSC(val);
     else this.ioRegs[addr & 0x7f] = val;
   }
 

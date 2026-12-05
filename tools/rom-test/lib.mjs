@@ -1,6 +1,6 @@
 // Arnés headless para el núcleo de GBJS. No modifica el emulador:
-// sustituye document/canvas/AudioContext y completa el puerto serie
-// (los tests de Blargg y Mooneye esperan a que SC bit 7 baje).
+// sustituye document/canvas/AudioContext. Los bytes del puerto serie
+// los entrega el núcleo al terminar cada transferencia con reloj interno.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -148,18 +148,6 @@ async function loadCPU() {
   return cpuModule.CPU;
 }
 
-function hookSerial(cpu, bytes) {
-  const orig = cpu.mmu.writeByte.bind(cpu.mmu);
-  cpu.mmu.writeByte = (addr, val) => {
-    orig(addr, val);
-    // Reloj interno (bit 0) y arranque (bit 7). Mooneye escribe 0x83; Blargg, 0x81.
-    if (addr === 0xff02 && (val & 0x81) === 0x81) {
-      bytes.push(cpu.mmu.ioRegs[0x01] & 0xff);
-      cpu.mmu.ioRegs[0x02] = val & 0x7f;
-    }
-  };
-}
-
 function hookFramePacing(cpu, counter) {
   if (cpu.gpu.updateGraphics.__paced) return;
   const orig = cpu.gpu.updateGraphics.bind(cpu.gpu);
@@ -188,9 +176,11 @@ function hookFramePacing(cpu, counter) {
 export async function createMachine() {
   const CPU = await loadCPU();
   const cpu = new CPU();
-  cpu.init();
   const serial = [];
-  hookSerial(cpu, serial);
+  cpu.serial.onTransmitted = (byte) => {
+    serial.push(byte & 0xff);
+  };
+  cpu.init();
   const counter = { cycles: 0, chunk: 0, frames: 0 };
   hookFramePacing(cpu, counter);
   return { cpu, serial, counter };

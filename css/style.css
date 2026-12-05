@@ -130,6 +130,30 @@ label {
   display: none;
 }
 
+#serial-console {
+  width: 50%;
+  font-size: 0.55rem;
+  line-height: 1.6;
+}
+
+#serial-console summary {
+  cursor: pointer;
+}
+
+#serial-log {
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 8rem;
+  overflow: auto;
+  margin: 0.5rem 0 0;
+  padding: 0.5rem;
+  background: var(--primary-color);
+  color: var(--elements-color);
+}
+
 #sav-buttons {
   width: 100%;
   display: flex;
@@ -753,6 +777,10 @@ input[type="range"] {
 
 /* MOBILE */
 @media ((orientation: landscape) and (max-width: 1024px) and (max-height: 540px)) or (orientation: portrait) {
+  #serial-console {
+    display: none;
+  }
+
   body {
     height: 100vh;
     gap: 0;

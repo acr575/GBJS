@@ -1,6 +1,7 @@
 import { OpcodeTable } from "./OpcodeTable.js";
 import { MMU } from "./MMU.js";
 import { Timer } from "./Timer.js";
+import { Serial } from "./Serial.js";
 import { PPU } from "./GPU.js";
 import { Joypad } from "./Joypad.js";
 import { APU } from "./APU/APU.js";
@@ -52,6 +53,8 @@ export class CPU {
 
     this.mmu = new MMU(this); // Memory Management
     this.timer = new Timer(this); // System timer
+    // Clocked from the timer's DIV counter, so it exists before the first tick.
+    this.serial = new Serial(this);
     this.gpu = new PPU(this); // Graphics Processing Unit
     this.joypad = new Joypad(this); // Input
     this.apu = new APU(this); // Audio
@@ -63,6 +66,7 @@ export class CPU {
 
   init() {
     this.mmu.clearMemory();
+    this.serial.reset();
 
     this.pc = 0x100;
     this.ime = false;
