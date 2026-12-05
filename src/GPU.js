@@ -12,6 +12,23 @@ export class PPU {
   #clock;
   #mode;
   #needsPresent = false;
+  // True while the scanline renderer is reading. Those reads are not CPU
+  // accesses: no bus conflict, no M-cycle stamp, but OAM stays hidden.
+  #ppuBus = false;
+
+  // OAM DMA. A write to FF46 is the request (M = 0). The transfer starts two
+  // M-cycles later and then moves one byte per M-cycle for 160 bytes.
+  // OAM reads return 0xFF for the whole copy, including across a restart:
+  // the previous transfer keeps the bus until the new one takes over.
+  #dmaActive = false;
+  #dmaQueued = false;
+  #dmaPage = 0;
+  #dmaIndex = 0;
+  #dmaNextAt = 0;
+  #dmaQueuedPage = 0;
+  #dmaQueuedAt = 0;
+  #dmaBlockFrom = Number.POSITIVE_INFINITY;
+  #dmaBlockUntil = 0;
 
   
   #lcdc = 0xff40; // LCD Control
@@ -160,16 +177,26 @@ export class PPU {
   }
 
   #drawScanLine() {
-    let lcdc = this.mmu.readByte(0xff40);
-    if (!testBit(lcdc, 7)) return;
+    this.#ppuBus = true;
+    try {
+      let lcdc = this.mmu.readByte(0xff40);
+      if (!testBit(lcdc, 7)) return;
 
-    const renderBGWin = testBit(lcdc, 0);
-    const renderSprites = testBit(lcdc, 1);
-    if (renderBGWin || renderSprites) {
-      if (renderBGWin) this.#renderBGWin();
-      if (renderSprites) this.#renderSprites();
-      this.#needsPresent = true;
+      const renderBGWin = testBit(lcdc, 0);
+      const renderSprites = testBit(lcdc, 1);
+      if (renderBGWin || renderSprites) {
+        if (renderBGWin) this.#renderBGWin();
+        if (renderSprites) this.#renderSprites();
+        this.#needsPresent = true;
+      }
+    } finally {
+      this.#ppuBus = false;
     }
+  }
+
+  /** @returns {boolean} True while #drawScanLine is on the bus. */
+  takingPpuBus() {
+    return this.#ppuBus;
   }
 
   #renderBGWin() {
@@ -402,15 +429,18 @@ export class PPU {
   }
 
   writeByte(addr, val) {
+    // FF46, not every I/O address that ends in 6. The register keeps the
+    // value written; the copy itself starts two M-cycles later.
+    if (addr === 0x46) {
+      this.mmu.ioRegs[0x46] = val;
+      this.#requestOamDma(val & 0xff);
+      return;
+    }
+
     switch (addr & 0xf) {
       // LY is set to 0 when game tries to write it
       case 0x4:
         this.#setLY(0);
-        break;
-
-      // Writing to DMA register executes DMA transfer
-      case 0x6:
-        this.#doDMATransfer(val);
         break;
 
       default:
@@ -422,10 +452,181 @@ export class PPU {
     this.mmu.ioRegs[this.#ly & 0x7f] = val;
   }
 
-  #doDMATransfer(data) {
-    const address = data << 8; // source address is data * 100
-    for (let i = 0; i < 160; i++)
-      this.mmu.writeByte(0xfe00 + i, this.mmu.readByte(address + i));
+  /**
+   * Drop a transfer without touching FF46. clearMemory uses this, and so
+   * does init: the post-boot register is 0xFF but the copy is long over.
+   */
+  resetOamDma() {
+    this.settleOamDma();
+  }
+
+  settleOamDma() {
+    this.#dmaActive = false;
+    this.#dmaQueued = false;
+    this.#dmaBlockFrom = Number.POSITIVE_INFINITY;
+    this.#dmaBlockUntil = 0;
+  }
+
+  /**
+   * Copy every byte whose M-cycle starts before `time`.
+   * @param {number} time Absolute T-cycle.
+   */
+  catchUpDma(time) {
+    let guard = 0;
+    while (this.#dmaActive && this.#dmaNextAt < time && guard++ < 400) {
+      const before = this.#dmaNextAt;
+      this.#copyDmaByte();
+      if (this.#dmaActive && this.#dmaNextAt <= before) break;
+    }
+  }
+
+  /**
+   * CPU read while a transfer may own the bus.
+   * HRAM and I/O (including FF46) are outside that bus. OAM reads as 0xFF
+   * for the whole copy. A read on the same bus as the source returns the
+   * byte the DMA is transferring this M-cycle; any other bus reads normally.
+   * @param {number} addr
+   * @param {number} time
+   * @returns {number|null} Replacement byte, or null to use the normal read.
+   */
+  dmaRead(addr, time) {
+    if (addr >= 0xff00) return null;
+    if (this.blocksOam(time) && addr >= 0xfe00 && addr < 0xfea0) return 0xff;
+    if (!this.blocksOam(time)) return null;
+
+    const bus = this.#cpuBus(addr);
+    const flight = this.#inFlight(time);
+    if (bus === null || !flight || this.#dmaBus(flight.page) !== bus)
+      return null;
+    return (
+      this.mmu.readRaw(this.#sourceAddress(flight.page, flight.index)) & 0xff
+    );
+  }
+
+  /**
+   * CPU write suppressed because DMA holds that bus, or because OAM is the
+   * destination and is not writable until the copy ends.
+   * @param {number} addr
+   * @param {number} time
+   * @returns {boolean}
+   */
+  dmaBlocksWrite(addr, time) {
+    if (addr >= 0xff00) return false;
+    if (this.blocksOam(time) && addr >= 0xfe00 && addr < 0xfea0) return true;
+    if (!this.blocksOam(time)) return false;
+
+    const bus = this.#cpuBus(addr);
+    const flight = this.#inFlight(time);
+    return bus !== null && !!flight && this.#dmaBus(flight.page) === bus;
+  }
+
+  /**
+   * @param {number} time
+   * @returns {boolean} True on an M-cycle that is copying a byte into OAM.
+   */
+  blocksOam(time) {
+    return time >= this.#dmaBlockFrom && time < this.#dmaBlockUntil;
+  }
+
+  #requestOamDma(page) {
+    const time = this.cpu.busTime();
+    const start = time + 8;
+    if (!this.blocksOam(time)) this.#dmaBlockFrom = start;
+    // 160 copies, one per M-cycle. The last one still returns 0xFF from OAM.
+    this.#dmaBlockUntil = start + 640;
+
+    if (!this.#dmaActive || this.#dmaNextAt >= start) {
+      this.#dmaPage = page;
+      this.#dmaIndex = 0;
+      this.#dmaNextAt = start;
+      this.#dmaQueued = false;
+      this.#dmaActive = true;
+      return;
+    }
+
+    // The running transfer keeps copying until `start`. Restarting does not
+    // open a gap in which OAM can be read.
+    this.#dmaQueuedPage = page;
+    this.#dmaQueuedAt = start;
+    this.#dmaQueued = true;
+  }
+
+  #copyDmaByte() {
+    if (this.#dmaQueued && this.#dmaNextAt >= this.#dmaQueuedAt) {
+      this.#dmaPage = this.#dmaQueuedPage;
+      this.#dmaIndex = 0;
+      this.#dmaNextAt = this.#dmaQueuedAt;
+      this.#dmaQueued = false;
+    }
+
+    this.oam[this.#dmaIndex] =
+      this.mmu.readRaw(this.#sourceAddress(this.#dmaPage, this.#dmaIndex)) &
+      0xff;
+    this.#dmaIndex += 1;
+    this.#dmaNextAt += 4;
+
+    if (this.#dmaIndex < 160) return;
+    if (this.#dmaQueued) {
+      this.#dmaPage = this.#dmaQueuedPage;
+      this.#dmaIndex = 0;
+      this.#dmaNextAt = this.#dmaQueuedAt;
+      this.#dmaQueued = false;
+      return;
+    }
+    this.#dmaActive = false;
+  }
+
+  /**
+   * Byte the transfer is moving on `time`, if that M-cycle is a copy.
+   * @param {number} time
+   * @returns {{page: number, index: number}|null}
+   */
+  #inFlight(time) {
+    if (!this.#dmaActive) return null;
+    let page = this.#dmaPage;
+    let index = this.#dmaIndex;
+    let at = this.#dmaNextAt;
+    if (this.#dmaQueued && at >= this.#dmaQueuedAt) {
+      page = this.#dmaQueuedPage;
+      index = 0;
+      at = this.#dmaQueuedAt;
+    }
+    if (at !== time || index >= 160) return null;
+    return { page, index };
+  }
+
+  /**
+   * DMG DMA address decode. $00–$7F and $A0–$BF use the cartridge bus,
+   * $80–$9F uses VRAM, and $C0–$FF uses work RAM. $FE00–$FFFF is not a
+   * source: the controller reads $DE00–$DFFF instead.
+   * @param {number} page
+   * @param {number} index
+   * @returns {number}
+   */
+  #sourceAddress(page, index) {
+    let addr = ((page & 0xff) << 8) | (index & 0xff);
+    if (addr >= 0xfe00) addr -= 0x2000;
+    return addr;
+  }
+
+  /** @param {number} page @returns {"ext"|"vram"|"wram"} */
+  #dmaBus(page) {
+    if (page < 0x80) return "ext";
+    if (page < 0xa0) return "vram";
+    if (page < 0xc0) return "ext";
+    return "wram";
+  }
+
+  /**
+   * @param {number} addr
+   * @returns {"ext"|"vram"|"wram"|null}
+   */
+  #cpuBus(addr) {
+    if (addr < 0x8000) return "ext";
+    if (addr < 0xa000) return "vram";
+    if (addr < 0xc000) return "ext";
+    if (addr < 0xfe00) return "wram";
+    return null;
   }
 
   updatePalette(palette) {
