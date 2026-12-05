@@ -159,12 +159,24 @@ export class APU {
   unmute(...channels) {
     if (channels.length === 0) {
       this.#clearQueue();
-      this.audioCtx?.resume?.();
+      this.resume();
       return;
     }
     for (const id of channels) {
       if (id >= 1 && id <= 4) this.#muted[id - 1] = false;
     }
+  }
+
+  /**
+   * The context is created with the page, before any gesture, so autoplay
+   * leaves it suspended. A buffer source used to resume it when a channel
+   * started; the script processor never starts one. Call this from the
+   * gesture itself (it is a no-op once the context is running).
+   */
+  resume() {
+    const ctx = this.audioCtx;
+    if (!ctx || ctx.state === "running" || ctx.state === "closed") return;
+    ctx.resume();
   }
 
   #loadLengthWhileOff(addr, value) {

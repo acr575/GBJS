@@ -86,6 +86,7 @@ class GameBoy {
     this.#handleResponsive();
     this.#handlePauseEmulation();
     this.#handleResumeEmulation();
+    this.#handleAudioUnlock();
     this.#handleQuitGameModal();
     this.#handleUserLeaveWindow();
     this.cpu.init();
@@ -211,6 +212,19 @@ class GameBoy {
     document.getElementById("resume-btn").onclick = () => {
       this.#resumeEmulation();
     };
+  }
+
+  // Opening the context at load leaves it suspended. Resume has to happen
+  // inside the gesture (the ROM button, the joypad, a key), including the
+  // first tap on a phone. Pause keeps it suspended until the game continues.
+  #handleAudioUnlock() {
+    const unlock = () => {
+      if (this.#gamePaused) return;
+      this.cpu.apu.resume();
+    };
+    document.addEventListener("pointerdown", unlock);
+    document.addEventListener("keydown", unlock);
+    document.addEventListener("touchend", unlock);
   }
 
   #handleQuitGameModal() {
