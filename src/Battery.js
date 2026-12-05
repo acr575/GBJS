@@ -1,7 +1,8 @@
 // Cartridge types whose Pan Docs name includes a battery. The header has no
 // battery bit; 0x0147 is the whole signal. HuC3, TAMA5 and the Pocket Camera
 // also ship with a cell, but their type bytes do not say so — add those when
-// a mapper for them exists. MBC3 is recognized here and still rejected at load.
+// a mapper for them exists. MBC3 (0x0F, 0x10, 0x13) is loaded by the MMU;
+// the timer carts store their clock in the `rtc` field.
 const BATTERY_TYPES = new Set([
   0x03, // MBC1+RAM+BATTERY
   0x06, // MBC2+BATTERY
@@ -35,9 +36,10 @@ const SAVE_DELAY_MS = 500;
 
 /**
  * Image stored for one cartridge.
- * `sram` is the external RAM (a copy). `rtc` is reserved for MBC3: this
- * module round-trips whatever structured-cloneable value the mapper stores
- * and does not tick a clock. Null until that mapper exists.
+ * `sram` is the external RAM (a copy). `rtc` is the MBC3 clock snapshot
+ * (registers, latched copy, sub-second counter, host timestamp). This
+ * module round-trips that value and does not tick the clock. Null when
+ * the cart has no timer.
  * @typedef {{ sram: Uint8Array, rtc: * }} BatteryImage
  */
 

@@ -12,7 +12,7 @@ export class MMU {
   #hram = null;
   #ie = 0;
   // Battery image. The key is null unless this cart's type has a cell.
-  // `#rtcSnapshot` stays null; MBC3 will store its clock there.
+  // `#rtcSnapshot` is the MBC3 clock (null on every other mapper).
   #battery = null;
   #batteryKey = null;
   #batteryTitle = "";
@@ -23,6 +23,7 @@ export class MMU {
   // Memory banking mode. None by default
   #MBC1 = false;
   #MBC2 = false;
+  #MBC3 = false;
   #MBC5 = false;
 
   #currentRomBank = 1; // ROM bank loaded. 1 by default bc 0 is loaded always
@@ -34,11 +35,34 @@ export class MMU {
   #mbc1RomBank = 1;
   #mbc1Secondary = 0;
   #mbc1Mode = 0;
+  // MBC3. The ROM bank is 7 bits and stores 0 as 1. The select register
+  // maps RAM banks 0-3 or, when the cart has a timer, RTC registers 8-12.
+  // Types 0x0F and 0x10 have the clock.
+  #mbc3RomBank = 1;
+  #mbc3Select = 0;
+  #mbc3Rtc = false;
+  // Live clock. Reads return `#rtcLatched`, copied on a 0->1 of bit 0 at
+  // 6000-7FFF. Seconds, minutes and hours count in binary past the civil
+  // limits (59/59/23 carry; 63/63/31 wrap without a carry).
+  #rtcSeconds = 0;
+  #rtcMinutes = 0;
+  #rtcHours = 0;
+  #rtcDays = 0;
+  #rtcControl = 0;
+  #rtcLatched = [0, 0, 0, 0, 0];
+  // T-cycles into the current second. Writing seconds clears it.
+  #rtcSubcycles = 0;
+  // Previous bit 0 written to the latch register.
+  #rtcLatchBit = 0;
+  // Host time when the CPU last stopped. Wall time until it runs again is
+  // added on resume, because the cell keeps the crystal going.
+  #rtcGapStart = 0;
   #romBankCount = 0;
   #ramBankCount = 0;
   #CARTRIDGE_MAX_SIZE = 1572864; // 1.5 MiB
   #RAM_BANK_SIZE = 0x2000; // 8 KiB
   #ROM_BANK_SIZE = 0x4000; // 16 KiB
+  #RTC_SECOND = 4194304; // T-cycles in one RTC second
 
   constructor(cpu) {
     this.cpu = cpu;
@@ -55,9 +79,11 @@ export class MMU {
     this.#ie = 0; //                       IE Flag            1    B.       Addr FFFF
 
     this.#battery = new BatteryStore();
+    // Captured at flush time, so the timestamp matches the live clock
+    // rather than the moment a register was last written.
     this.#readBatteryImage = () => ({
       sram: new Uint8Array(this.#eram),
-      rtc: this.#rtcSnapshot,
+      rtc: this.#captureRtc(),
     });
   }
 
@@ -122,11 +148,17 @@ export class MMU {
           // Set memory banking mode
           if (cartridgeType >= 1 && cartridgeType <= 3) this.#MBC1 = true;
           // else if (cartridgeType == 5 || cartridgeType == 6) this.MBC2 = true;
-          else if (cartridgeType >= 0x19 && cartridgeType <= 0x1e)
+          else if (cartridgeType >= 0x0f && cartridgeType <= 0x13) {
+            this.#MBC3 = true;
+            // 0x0F timer+battery, 0x10 timer+RAM+battery. 0x11-0x13 have no clock.
+            this.#mbc3Rtc = cartridgeType == 0x0f || cartridgeType == 0x10;
+          } else if (cartridgeType >= 0x19 && cartridgeType <= 0x1e)
             this.#MBC5 = true;
           else if (cartridgeType != 0)
             return reject(
-              new Error("Unsupported MBC. Only MBC1 and MBC5 games allowed.")
+              new Error(
+                "Unsupported MBC. Only MBC1, MBC3 and MBC5 games allowed."
+              )
             );
 
           // Initialize ram banks. 8KiB each bank. A battery image may replace
@@ -188,6 +220,7 @@ export class MMU {
     // Read from current loaded bank
     else if (addr >= 0x4000 && addr < 0x8000) {
       if (this.#MBC1) return this.#readMbc1Rom(addr, true);
+      if (this.#MBC3) return this.#readMbc3Rom(addr);
       const romAddr =
         (addr & 0x3fff) + this.#currentRomBank * this.#ROM_BANK_SIZE;
       return this.cartridge[romAddr % this.cartridge.length]; // Prevent out-of-bounds
@@ -195,9 +228,10 @@ export class MMU {
     // VRAM
     else if (addr >= 0x8000 && addr < 0xa000)
       return this.cpu.gpu.vram[addr & 0x1fff];
-    // ERAM. MBC1 returns 0xFF while the RAM is disabled.
+    // ERAM. MBC1 and MBC3 return 0xFF while the RAM is disabled.
     else if (addr >= 0xa000 && addr < 0xc000) {
       if (this.#MBC1) return this.#readMbc1Ram(addr);
+      if (this.#MBC3) return this.#readMbc3Ram(addr);
       return this.#eram[
         (addr & 0x1fff) + this.#currentRamBank * this.#RAM_BANK_SIZE
       ];
@@ -233,14 +267,18 @@ export class MMU {
     // VRAM
     else if (addr >= 0x8000 && addr < 0xa000)
       this.cpu.gpu.vram[addr & 0x1fff] = val;
-    // ERAM
-    else if (addr >= 0xa000 && addr < 0xc000 && this.#isRamBankingEnabled) {
-      if (this.#MBC1) this.#writeMbc1Ram(addr, val);
-      else
-        this.#eram[
-          (addr & 0x1fff) + this.#currentRamBank * this.#RAM_BANK_SIZE
-        ] = val;
-      this.#noteBatteryWrite();
+    // ERAM. MBC3 also maps the RTC here, and ignores the write when disabled.
+    else if (addr >= 0xa000 && addr < 0xc000) {
+      if (this.#MBC3) {
+        if (this.#writeMbc3Ram(addr, val)) this.#noteBatteryWrite();
+      } else if (this.#isRamBankingEnabled) {
+        if (this.#MBC1) this.#writeMbc1Ram(addr, val);
+        else
+          this.#eram[
+            (addr & 0x1fff) + this.#currentRamBank * this.#RAM_BANK_SIZE
+          ] = val;
+        this.#noteBatteryWrite();
+      }
     }
     // WRAM & ECHO RAM
     else if (addr >= 0xc000 && addr < 0xfe00) this.#wram[addr & 0x1fff] = val;
@@ -275,6 +313,7 @@ export class MMU {
   #resetMbc() {
     this.#MBC1 = false;
     this.#MBC2 = false;
+    this.#MBC3 = false;
     this.#MBC5 = false;
     this.#currentRomBank = 1;
     this.#currentRamBank = 0;
@@ -282,11 +321,27 @@ export class MMU {
     this.#mbc1RomBank = 1;
     this.#mbc1Secondary = 0;
     this.#mbc1Mode = 0;
+    this.#mbc3RomBank = 1;
+    this.#mbc3Select = 0;
+    this.#mbc3Rtc = false;
+    this.#resetRtc();
+  }
+
+  #resetRtc() {
+    this.#rtcSeconds = 0;
+    this.#rtcMinutes = 0;
+    this.#rtcHours = 0;
+    this.#rtcDays = 0;
+    this.#rtcControl = 0;
+    this.#rtcLatched = [0, 0, 0, 0, 0];
+    this.#rtcSubcycles = 0;
+    this.#rtcLatchBit = 0;
+    this.#rtcGapStart = 0;
   }
 
   #handleBankChange(addr, val) {
-    // Enable RAM
-    if (addr < 0x2000 && (this.#MBC1 || this.#MBC2 || this.#MBC5))
+    // Enable RAM (and, on MBC3, the RTC registers).
+    if (addr < 0x2000 && (this.#MBC1 || this.#MBC2 || this.#MBC3 || this.#MBC5))
       this.#enableRamBanking(addr, val);
     // ROM Bank number (lower 8 bits) - MBC5: 0x2000–0x2FFF
     else if (this.#MBC5 && addr >= 0x2000 && addr < 0x3000)
@@ -308,6 +363,17 @@ export class MMU {
     // MBC1: banking mode. 0 locks RAM and 0000-3FFF to bank 0.
     else if (this.#MBC1 && addr >= 0x6000 && addr < 0x8000)
       this.#mbc1Mode = val & 0x01;
+    // MBC3: 7-bit ROM bank. 0 in this register is treated as 1.
+    else if (this.#MBC3 && addr >= 0x2000 && addr < 0x4000) {
+      const bank = val & 0x7f;
+      this.#mbc3RomBank = bank == 0 ? 1 : bank;
+    }
+    // MBC3: RAM bank 0-3, or RTC register 8-12.
+    else if (this.#MBC3 && addr >= 0x4000 && addr < 0x6000)
+      this.#mbc3Select = val & 0xff;
+    // MBC3: latch the clock on a 0->1 of bit 0 (the 00 then 01 sequence).
+    else if (this.#MBC3 && addr >= 0x6000 && addr < 0x8000)
+      this.#writeRtcLatch(val);
     // MBC2 ROM bank is the low nibble, and 0 is treated as 1.
     else if (this.#MBC2 && addr >= 0x2000 && addr < 0x4000)
       this.#currentRomBank = val & 0x0f || 1;
@@ -361,33 +427,364 @@ export class MMU {
       val;
   }
 
-  /**
-   * True when this cart has a battery and external RAM to keep.
-   * @returns {boolean}
-   */
-  hasBattery() {
-    return this.#batteryKey != null && this.#eram.length > 0;
+  #readMbc3Rom(addr) {
+    const bank = this.#selectBank(this.#mbc3RomBank, this.#romBankCount);
+    return this.cartridge[bank * this.#ROM_BANK_SIZE + (addr & 0x3fff)];
+  }
+
+  // Installed RAM bank for `sel`, or -1. 8-12 are the clock, not RAM.
+  #mbc3RamBank(sel) {
+    if (sel > 0x07 || sel >= this.#ramBankCount) return -1;
+    return this.#selectBank(sel, this.#ramBankCount);
+  }
+
+  #readMbc3Ram(addr) {
+    if (!this.#isRamBankingEnabled) return 0xff;
+    const sel = this.#mbc3Select;
+    if (this.#mbc3Rtc && sel >= 0x08 && sel <= 0x0c)
+      return this.#rtcLatched[sel - 0x08];
+    const bank = this.#mbc3RamBank(sel);
+    if (bank < 0) return 0xff;
+    return this.#eram[(addr & 0x1fff) + bank * this.#RAM_BANK_SIZE];
   }
 
   /**
-   * Clock snapshot stored next to the SRAM. Always null until MBC3 writes
-   * one. The mapper owns the shape; callers get a clone.
-   * @returns {*}
+   * @returns {boolean} True when a battery-backed byte changed.
+   */
+  #writeMbc3Ram(addr, val) {
+    if (!this.#isRamBankingEnabled) return false;
+    const sel = this.#mbc3Select;
+    if (this.#mbc3Rtc && sel >= 0x08 && sel <= 0x0c) {
+      this.#writeRtcRegister(sel - 0x08, val & 0xff);
+      return true;
+    }
+    const bank = this.#mbc3RamBank(sel);
+    if (bank < 0) return false;
+    this.#eram[(addr & 0x1fff) + bank * this.#RAM_BANK_SIZE] = val;
+    return true;
+  }
+
+  #writeRtcLatch(val) {
+    if (!this.#mbc3Rtc) return;
+    const bit = val & 1;
+    // Rising edge of bit 0. Games write 00h, then 01h.
+    if (bit && !this.#rtcLatchBit) {
+      this.#rtcLatched = this.#rtcRegs();
+      this.#noteBatteryWrite();
+    }
+    this.#rtcLatchBit = bit;
+  }
+
+  #rtcRegs() {
+    return [
+      this.#rtcSeconds,
+      this.#rtcMinutes,
+      this.#rtcHours,
+      this.#rtcDays,
+      this.#rtcControl,
+    ];
+  }
+
+  #dayCount() {
+    return ((this.#rtcControl & 0x01) << 8) | this.#rtcDays;
+  }
+
+  #setDayCount(days) {
+    this.#rtcDays = days & 0xff;
+    if (days & 0x100) this.#rtcControl |= 0x01;
+    else this.#rtcControl &= ~0x01;
+  }
+
+  #rtcHalted() {
+    return (this.#rtcControl & 0x40) != 0;
+  }
+
+  // 59/59/23 carry into the next unit. The bit-width limits (63/63/31)
+  // wrap to 0 and do not carry.
+  #tickRtcSecond() {
+    if (this.#rtcSeconds == 59) {
+      this.#rtcSeconds = 0;
+      this.#tickRtcMinute();
+      return;
+    }
+    this.#rtcSeconds = (this.#rtcSeconds + 1) & 0x3f;
+  }
+
+  #tickRtcMinute() {
+    if (this.#rtcMinutes == 59) {
+      this.#rtcMinutes = 0;
+      this.#tickRtcHour();
+      return;
+    }
+    this.#rtcMinutes = (this.#rtcMinutes + 1) & 0x3f;
+  }
+
+  #tickRtcHour() {
+    if (this.#rtcHours == 23) {
+      this.#rtcHours = 0;
+      this.#tickRtcDay();
+      return;
+    }
+    this.#rtcHours = (this.#rtcHours + 1) & 0x1f;
+  }
+
+  #tickRtcDay() {
+    const next = (this.#dayCount() + 1) & 0x1ff;
+    if (next == 0) this.#rtcControl |= 0x80;
+    this.#setDayCount(next);
+  }
+
+  #rtcInRange() {
+    return (
+      this.#rtcSeconds <= 59 &&
+      this.#rtcMinutes <= 59 &&
+      this.#rtcHours <= 23
+    );
+  }
+
+  #addRtcSeconds(count) {
+    let left = count;
+    while (left > 0 && !this.#rtcInRange()) {
+      this.#tickRtcSecond();
+      left--;
+    }
+    if (left <= 0) return;
+
+    let sec = this.#rtcSeconds + left;
+    let min = this.#rtcMinutes + Math.floor(sec / 60);
+    sec %= 60;
+    let hour = this.#rtcHours + Math.floor(min / 60);
+    min %= 60;
+    let days = this.#dayCount() + Math.floor(hour / 24);
+    hour %= 24;
+    if (days >= 512) {
+      this.#rtcControl |= 0x80;
+      days %= 512;
+    }
+    this.#rtcSeconds = sec;
+    this.#rtcMinutes = min;
+    this.#rtcHours = hour;
+    this.#setDayCount(days);
+  }
+
+  #addRtcCycles(cycles) {
+    if (cycles <= 0 || this.#rtcHalted()) return;
+    this.#rtcSubcycles += cycles;
+    while (this.#rtcSubcycles >= this.#RTC_SECOND) {
+      this.#rtcSubcycles -= this.#RTC_SECOND;
+      this.#tickRtcSecond();
+    }
+  }
+
+  /**
+   * Advance the MBC3 clock by `cycles` T-cycles. A halted clock holds
+   * its sub-second counter. No-op on a cart without a timer.
+   * @param {number} cycles
+   */
+  tickRtc(cycles) {
+    if (!this.#mbc3Rtc || this.#rtcHalted() || cycles <= 0) return;
+    const crossed = this.#rtcSubcycles + cycles >= this.#RTC_SECOND;
+    this.#addRtcCycles(cycles);
+    if (crossed) this.#noteBatteryWrite();
+  }
+
+  #addRtcMs(ms) {
+    if (!this.#mbc3Rtc || this.#rtcHalted() || ms <= 0) return;
+    const whole = Math.floor(ms / 1000);
+    const frac = ms - whole * 1000;
+    if (whole > 0) this.#addRtcSeconds(whole);
+    this.#addRtcCycles(Math.floor((frac * this.#RTC_SECOND) / 1000));
+  }
+
+  #writeRtcRegister(index, value) {
+    const masks = [0x3f, 0x3f, 0x1f, 0xff, 0xc1];
+    const masked = value & masks[index];
+    // Writing seconds restarts the 1 Hz divider. The other registers leave it.
+    if (index == 0) this.#rtcSubcycles = 0;
+    if (index == 0) this.#rtcSeconds = masked;
+    else if (index == 1) this.#rtcMinutes = masked;
+    else if (index == 2) this.#rtcHours = masked;
+    else if (index == 3) this.#rtcDays = masked;
+    else this.#rtcControl = masked;
+  }
+
+  /**
+   * Fold wall time spent with the CPU stopped into the clock and keep
+   * the gap open at `now`, so a later resume does not add it twice.
+   * @param {number} [now]
+   */
+  #foldRtcGap(now = Date.now()) {
+    if (!this.#rtcGapStart) return;
+    const delta = now - this.#rtcGapStart;
+    this.#rtcGapStart = now;
+    if (delta > 0) this.#addRtcMs(delta);
+  }
+
+  /** The CPU stopped. Wall time until `resumeRtc` advances a running clock. */
+  pauseRtc() {
+    if (!this.#mbc3Rtc || this.#rtcGapStart) return;
+    this.#rtcGapStart = Date.now();
+  }
+
+  /** The CPU is running again. Add the wall time since `pauseRtc`. */
+  resumeRtc() {
+    if (!this.#rtcGapStart) return;
+    this.#foldRtcGap();
+    this.#rtcGapStart = 0;
+  }
+
+  #rtcPlain() {
+    return {
+      seconds: this.#rtcSeconds,
+      minutes: this.#rtcMinutes,
+      hours: this.#rtcHours,
+      days: this.#rtcDays,
+      control: this.#rtcControl,
+      latched: this.#rtcLatched.slice(),
+      subcycles: this.#rtcSubcycles,
+      timestamp: Date.now(),
+    };
+  }
+
+  /**
+   * Live clock plus the host time it belongs to. Null without an MBC3 timer.
+   * @returns {object|null}
+   */
+  #captureRtc() {
+    if (!this.#mbc3Rtc) return this.#rtcSnapshot;
+    this.#foldRtcGap();
+    const snap = this.#rtcPlain();
+    this.#rtcSnapshot = snap;
+    return snap;
+  }
+
+  /**
+   * Restore a clock and, unless it is halted, add the host time since
+   * `snapshot.timestamp` (milliseconds). A future timestamp is left alone.
+   * @param {*} snapshot
+   */
+  #applyRtcSnapshot(snapshot) {
+    if (!this.#mbc3Rtc || !snapshot || typeof snapshot != "object") return;
+    if (!Number.isFinite(snapshot.seconds)) return;
+
+    const masks = [0x3f, 0x3f, 0x1f, 0xff, 0xc1];
+    this.#rtcSeconds = (snapshot.seconds & masks[0]) >>> 0;
+    this.#rtcMinutes = (snapshot.minutes & masks[1]) >>> 0;
+    this.#rtcHours = (snapshot.hours & masks[2]) >>> 0;
+    this.#rtcDays = (snapshot.days & masks[3]) >>> 0;
+    this.#rtcControl = (snapshot.control & masks[4]) >>> 0;
+
+    const latched = snapshot.latched;
+    if (Array.isArray(latched) && latched.length >= 5)
+      this.#rtcLatched = [0, 1, 2, 3, 4].map(
+        (i) => (latched[i] & masks[i]) >>> 0
+      );
+    else this.#rtcLatched = this.#rtcRegs();
+
+    let sub = snapshot.subcycles | 0;
+    if (sub < 0) sub = 0;
+    this.#rtcSubcycles = sub % this.#RTC_SECOND;
+
+    const ts = Number(snapshot.timestamp);
+    const now = Date.now();
+    if (Number.isFinite(ts) && ts > 0 && ts < now) this.#addRtcMs(now - ts);
+    this.#rtcSnapshot = this.#rtcPlain();
+  }
+
+  #readU32(bytes, offset) {
+    return (
+      (bytes[offset] |
+        (bytes[offset + 1] << 8) |
+        (bytes[offset + 2] << 16) |
+        (bytes[offset + 3] << 24)) >>>
+      0
+    );
+  }
+
+  // 48 bytes, little-endian, as VBA, BGB and mGBA append them: five live
+  // registers, five latched registers, then a 64-bit Unix timestamp.
+  // A 44-byte block is the same with a 32-bit timestamp.
+  #encodeRtcSav() {
+    this.#foldRtcGap();
+    const buf = new Uint8Array(48);
+    const live = this.#rtcRegs();
+    for (let i = 0; i < 5; i++) buf[i * 4] = live[i];
+    for (let i = 0; i < 5; i++) buf[20 + i * 4] = this.#rtcLatched[i];
+    const unix = BigInt(Math.floor(Date.now() / 1000));
+    new DataView(buf.buffer).setBigUint64(40, unix, true);
+    return buf;
+  }
+
+  #importRtcSav(block) {
+    const liveOff = [0, 4, 8, 12, 16];
+    const latchedOff = [20, 24, 28, 32, 36];
+    let unix;
+    if (block.length >= 48) {
+      unix = Number(
+        new DataView(block.buffer, block.byteOffset + 40, 8).getBigUint64(
+          0,
+          true
+        )
+      );
+    } else unix = this.#readU32(block, 40);
+
+    const nowSec = Date.now() / 1000;
+    const future = !Number.isFinite(unix) || unix > nowSec + 1;
+    this.#applyRtcSnapshot({
+      seconds: block[liveOff[0]],
+      minutes: block[liveOff[1]],
+      hours: block[liveOff[2]],
+      days: block[liveOff[3]],
+      control: block[liveOff[4]],
+      latched: latchedOff.map((off) => block[off]),
+      subcycles: 0,
+      timestamp: future ? Date.now() : unix * 1000,
+    });
+  }
+
+  /**
+   * True when this cart has a battery and something to keep: external RAM,
+   * an MBC3 clock, or both.
+   * @returns {boolean}
+   */
+  hasBattery() {
+    return (
+      this.#batteryKey != null && (this.#eram.length > 0 || this.#mbc3Rtc)
+    );
+  }
+
+  /**
+   * Clock snapshot stored next to the SRAM. Null without an MBC3 timer.
+   * The shape is `{ seconds, minutes, hours, days, control, latched,
+   * subcycles, timestamp }`: the five live registers, the latched copy a
+   * read returns, T-cycles into the current second, and the host millisecond
+   * timestamp those counters belong to. Callers get a clone.
+   * @returns {object|null}
    */
   getRtcSnapshot() {
+    if (this.#mbc3Rtc) return structuredClone(this.#captureRtc());
     if (this.#rtcSnapshot == null) return null;
     return structuredClone(this.#rtcSnapshot);
   }
 
   /**
-   * Replace the RTC snapshot and schedule a battery write. MBC3 calls this
-   * when the clock is latched, halted or saved. Pass null to clear it. The
-   * value must be structured-cloneable. No-op without a battery cart.
+   * Replace the RTC snapshot and schedule a battery write. On an MBC3 timer
+   * the value is the shape `getRtcSnapshot` returns; host time since
+   * `timestamp` is added unless the halt bit is set. Pass null to clear the
+   * clock. No-op without a battery cart.
    * @param {*} snapshot
    */
   setRtcSnapshot(snapshot) {
     if (!this.#batteryKey) return;
-    this.#rtcSnapshot = snapshot == null ? null : structuredClone(snapshot);
+    if (!this.#mbc3Rtc) {
+      this.#rtcSnapshot = snapshot == null ? null : structuredClone(snapshot);
+      this.#noteBatteryWrite();
+      return;
+    }
+    if (snapshot == null) this.#resetRtc();
+    else this.#applyRtcSnapshot(snapshot);
+    if (this.#rtcGapStart) this.#rtcGapStart = Date.now();
+    this.#rtcSnapshot = this.#rtcPlain();
     this.#noteBatteryWrite();
   }
 
@@ -400,12 +797,19 @@ export class MMU {
   }
 
   /**
-   * Raw external RAM for a .sav file. RTC is not appended.
+   * External RAM for a .sav file. An MBC3 timer appends the 48-byte RTC
+   * block used by VBA, BGB and mGBA.
    * @returns {Uint8Array|null}
    */
   exportSav() {
     if (!this.hasBattery()) return null;
-    return new Uint8Array(this.#eram);
+    const sram = new Uint8Array(this.#eram);
+    if (!this.#mbc3Rtc) return sram;
+    const rtc = this.#encodeRtcSav();
+    const out = new Uint8Array(sram.length + rtc.length);
+    out.set(sram, 0);
+    out.set(rtc, sram.length);
+    return out;
   }
 
   /**
@@ -424,15 +828,27 @@ export class MMU {
    */
   importSav(bytes) {
     if (!this.hasBattery())
-      throw new Error("This cartridge has no battery RAM.");
+      throw new Error("This cartridge has no battery save.");
     const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-    if (data.length != this.#eram.length)
+    const ramLen = this.#eram.length;
+    const extra = data.length - ramLen;
+    const rtcBlock = this.#mbc3Rtc && (extra == 48 || extra == 44);
+    if (extra != 0 && !rtcBlock)
       throw new Error(
         "Save file size does not match this cartridge (" +
-          this.#eram.length +
-          " bytes)."
+          ramLen +
+          (this.#mbc3Rtc ? " bytes, or that plus 44 or 48 of RTC" : " bytes") +
+          ")."
       );
-    this.#eram.set(data);
+    if (ramLen == 0 && extra == 0)
+      throw new Error(
+        "Save file size does not match this cartridge (48 bytes of RTC)."
+      );
+    if (ramLen > 0) this.#eram.set(data.subarray(0, ramLen));
+    if (rtcBlock) {
+      this.#importRtcSav(data.subarray(ramLen));
+      if (this.#rtcGapStart) this.#rtcGapStart = Date.now();
+    }
     this.#noteBatteryWrite();
     return this.flushBattery();
   }
@@ -449,32 +865,36 @@ export class MMU {
     const key = cartridgeGameKey(this.cartridge);
     if (!key) return;
     const title = cartridgeTitle(this.cartridge);
-    const image =
-      this.#eram.length > 0 ? await this.#battery.load(key) : null;
+    const image = await this.#battery.load(key);
     // A newer load() owns the bus. Don't write this cart's RAM over it.
     if (generation != this.#loadGeneration) return;
     this.#batteryKey = key;
     this.#batteryTitle = title;
     if (!image) return;
-    if (image.sram.length != this.#eram.length) {
-      console.error(
-        "Battery SRAM size does not match this cartridge (" +
-          image.sram.length +
-          " stored, " +
-          this.#eram.length +
-          " on the cart)."
-      );
-      return;
+    let restored = false;
+    if (this.#eram.length > 0) {
+      if (image.sram.length == this.#eram.length) {
+        this.#eram.set(image.sram);
+        restored = true;
+      } else
+        console.error(
+          "Battery SRAM size does not match this cartridge (" +
+            image.sram.length +
+            " stored, " +
+            this.#eram.length +
+            " on the cart)."
+        );
     }
-    this.#eram.set(image.sram);
-    // Kept for the next save. MBC3 is what will read it.
-    this.#rtcSnapshot = image.rtc ?? null;
-    console.log("Battery RAM restored.");
+    if (this.#mbc3Rtc && image.rtc != null) {
+      this.#applyRtcSnapshot(image.rtc);
+      restored = true;
+    }
+    if (restored) console.log("Battery RAM restored.");
   }
 
   #noteBatteryWrite() {
     if (!this.#batteryKey) return;
-    if (this.#eram.length == 0 && this.#rtcSnapshot == null) return;
+    if (this.#eram.length == 0 && !this.#mbc3Rtc) return;
     this.#battery.markDirty(this.#batteryKey, this.#readBatteryImage);
   }
 
