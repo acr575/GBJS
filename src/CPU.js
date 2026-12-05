@@ -443,6 +443,8 @@ export class CPU {
     this.#cycleCounter += cycles;
     this.gpu.catchUpDma(this.#cycleCounter);
     this.timer.updateTimers(cycles);
+    // MBC3 crystal. At 1x this is wall time; a pause adds the gap separately.
+    this.mmu.tickRtc(cycles);
     const vBlank = this.gpu.updateGraphics(cycles);
     this.apu.updateAudio(cycles);
     return vBlank === true;

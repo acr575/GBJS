@@ -153,7 +153,7 @@ class GameBoy {
   #exportSav() {
     const bytes = this.cpu.mmu.exportSav();
     if (!bytes) {
-      this.#showSavStatus("This cartridge has no battery RAM.");
+      this.#showSavStatus("This cartridge has no battery save.");
       return;
     }
 
@@ -358,6 +358,8 @@ class GameBoy {
 
   #pauseEmulation() {
     if (this.#gamePaused) return;
+    // The cartridge clock keeps running while the CPU is stopped.
+    this.cpu.mmu.pauseRtc();
     this.#stopLoop();
     this.cpu.apu.mute();
     this.#switchState("paused");
@@ -365,6 +367,7 @@ class GameBoy {
 
   #resumeEmulation() {
     if (!this.#gamePaused) return;
+    this.cpu.mmu.resumeRtc();
     this.#resetClock();
     this.#scheduleFrame();
     this.cpu.apu.unmute();
