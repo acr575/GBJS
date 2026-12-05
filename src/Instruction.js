@@ -278,9 +278,10 @@ export class Instruction {
    * @returns {number} - The 16-bit value popped.
    */
   pop(register) {
-    // Get current sp value (lowByte) and next one (highByte)
-    const highByte = this.cpu.mmu.readByte(this.cpu.sp + 1);
+    // Low byte at (SP), then the high byte, one M-cycle apart. RETI's timing
+    // tests read OAM on the second of those cycles.
     const lowByte = this.cpu.mmu.readByte(this.cpu.sp);
+    const highByte = this.cpu.mmu.readByte(this.cpu.sp + 1);
 
     // Bitwise OR to make 16-bit value
     const value = (highByte << 8) | lowByte;
